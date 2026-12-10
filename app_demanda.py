@@ -48,6 +48,7 @@ st.markdown(
         section[data-testid="stSidebar"] .stMarkdown,
         section[data-testid="stSidebar"] .stMarkdown p,
         section[data-testid="stSidebar"] .stMarkdown li {{
+            color: {COLOR_TEXTO} !important;
             font-size: 0.74rem !important;
             line-height: 1.25 !important;
             margin-bottom: 0.2rem !important;
@@ -112,7 +113,7 @@ st.markdown(
         div[data-testid="stMetric"] div[data-testid="stMetricValue"] {{
             font-size: 1.25rem !important;
         }}
-        label, .stFileUploader label, .stTextInput label, .stNumberInput label, .stSelectbox label, .stCheckbox label {{
+        label, .stFileUploader label, .stTextInput label, .stNumberInput label, .stSelectbox label, .stMultiselect label, .stCheckbox label {{
             font-size: 0.84rem !important;
         }}
         div.stButton > button[kind="primary"] {{
@@ -151,6 +152,101 @@ NOMBRES_MESES_ES = {
     5: "Mayo", 6: "Junio", 7: "Julio", 8: "Agosto",
     9: "Septiembre", 10: "Octubre", 11: "Noviembre", 12: "Diciembre",
 }
+
+
+def _leer_df_tabla(ruta_archivo, hoja=None):
+    ext = os.path.splitext(ruta_archivo)[1].lower()
+    if ext in (".xlsx", ".xls"):
+        hojas = prediccion.listar_hojas_excel(ruta_archivo)
+        hoja_usar = hoja if (hoja is not None and hoja in hojas) else (hojas[0] if hojas else 0)
+        df = pd.read_excel(ruta_archivo, sheet_name=hoja_usar)
+    elif ext == ".csv":
+        df = pd.read_csv(ruta_archivo)
+    else:
+        raise ValueError(f"Formato no soportado ({ext}). Usa .xlsx, .xls o .csv")
+    df.columns = df.columns.astype(str).str.strip()
+    return df
+
+
+def _guardar_df_tabla(df, ruta_destino, nombre_hoja="Datos"):
+    ext = os.path.splitext(ruta_destino)[1].lower()
+    if ext == ".csv":
+        df.to_csv(ruta_destino, index=False)
+    else:
+        hoja_ok = str(nombre_hoja or "Datos")[:31]
+        with pd.ExcelWriter(ruta_destino, engine="openpyxl") as writer:
+            df.to_excel(writer, sheet_name=hoja_ok, index=False)
+
+
+def _valores_unicos_columna(df, col_name):
+    if df is None or df.empty or not col_name or col_name not in df.columns:
+        return []
+    serie = df[col_name].dropna().astype("string").str.strip()
+    serie = serie[(serie != "") & (serie.str.lower() != "nan") & (serie.str.lower() != "none")]
+    return sorted(serie.unique().tolist())
+
+
+def _filtrar_df_por_segmento(
+    df,
+    col_prov=None,
+    col_cat=None,
+    provs_sel=None,
+    cats_sel=None,
+    es_stock=False,
+    col_local=None,
+):
+    provs_sel = provs_sel or []
+    cats_sel = cats_sel or []
+    if not provs_sel and not cats_sel:
+        return df.copy()
+
+    sub = df.copy()
+    mask = pd.Series(True, index=sub.index)
+
+    # Identificar filas del CD sin etiqueta de proveedor/categoría para no perder stock centralizado
+    es_cd_mask = pd.Series(False, index=sub.index)
+    if es_stock:
+        if "Es_Centro_Distribucion" in sub.columns:
+            es_cd_mask = (
+                sub["Es_Centro_Distribucion"]
+                .astype("string")
+                .fillna("")
+                .str.strip()
+                .str.upper()
+                .isin({"SI", "SÍ", "TRUE", "1", "CD"})
+            )
+        elif col_local and col_local in sub.columns:
+            es_cd_mask = (
+                sub[col_local]
+                .astype("string")
+                .fillna("")
+                .str.lower()
+                .str.contains("centro de distribu|bodega matriz|cd")
+            )
+
+    if provs_sel:
+        if col_prov and col_prov in sub.columns:
+            s_prov = sub[col_prov].astype("string").fillna("").str.strip()
+            m_prov = s_prov.isin(provs_sel)
+            if es_stock:
+                m_prov = m_prov | (es_cd_mask & (s_prov == ""))
+            mask = mask & m_prov
+        else:
+            # Si el archivo no tiene columna proveedor pero se pidió filtrar por proveedor,
+            # en ventas queda vacío y en stock solo conserva filas de CD si existen.
+            mask = mask & (es_cd_mask if es_stock else False)
+
+    if cats_sel:
+        if col_cat and col_cat in sub.columns:
+            s_cat = sub[col_cat].astype("string").fillna("").str.strip()
+            m_cat = s_cat.isin(cats_sel)
+            if es_stock:
+                m_cat = m_cat | (es_cd_mask & (s_cat == ""))
+            mask = mask & m_cat
+        else:
+            mask = mask & (es_cd_mask if es_stock else False)
+
+    return sub[mask].copy()
 
 
 def _extraer_rango_desde_df(df_hist, mapeo_ventas=None):
@@ -249,7 +345,7 @@ def _inspeccionar_y_detectar_rango(ruta_archivo, hoja=None):
     }
     mapeo_sug = prediccion.analizar_mapeo_columnas(info_tabla, prediccion.ESPEC_CAMPOS_VENTAS)["mapeo_sugerido"]
     rango = _extraer_rango_desde_df(df_full, mapeo_ventas=mapeo_sug)
-    return info_tabla, rango
+    return info_tabla, rango, df_full
 
 
 def _grafico_pastel_estados(df):
@@ -407,6 +503,8 @@ hay_dudas_pendientes = False
 rango_detectado = None
 ym_inicio_sel = None
 ym_fin_sel = None
+df_ventas_preview = None
+df_stock_preview = None
 
 if archivo_hist_up is not None:
     firma_v = _firma_archivo(archivo_hist_up)
@@ -421,14 +519,17 @@ if archivo_hist_up is not None:
                 hojas_v_list = prediccion.listar_hojas_excel(ruta_tmp_v)
                 info_por_hoja = {}
                 rangos_por_hoja = {}
+                dfs_por_hoja = {}
                 hoja_principal = hojas_v_list[0] if hojas_v_list else None
-                info_p, rango_p = _inspeccionar_y_detectar_rango(ruta_tmp_v, hoja=hoja_principal)
+                info_p, rango_p, df_p = _inspeccionar_y_detectar_rango(ruta_tmp_v, hoja=hoja_principal)
                 info_por_hoja[hoja_principal] = info_p
                 rangos_por_hoja[hoja_principal] = rango_p
+                dfs_por_hoja[hoja_principal] = df_p
             cache_insp[key_v] = {
                 "hojas": hojas_v_list,
                 "info_por_hoja": info_por_hoja,
                 "rangos_por_hoja": rangos_por_hoja,
+                "dfs_por_hoja": dfs_por_hoja,
             }
 
     datos_v = cache_insp[key_v]
@@ -446,14 +547,16 @@ if archivo_hist_up is not None:
                     ruta_h = os.path.join(tmp_h, f"hoja_v{ext_v}")
                     with open(ruta_h, "wb") as f:
                         f.write(archivo_hist_up.getbuffer())
-                    info_h, rango_h = _inspeccionar_y_detectar_rango(ruta_h, hoja=hoja_ventas_sel)
+                    info_h, rango_h, df_h = _inspeccionar_y_detectar_rango(ruta_h, hoja=hoja_ventas_sel)
                     datos_v["info_por_hoja"][hoja_ventas_sel] = info_h
                     datos_v["rangos_por_hoja"][hoja_ventas_sel] = rango_h
+                    datos_v["dfs_por_hoja"][hoja_ventas_sel] = df_h
     elif hojas_v:
         hoja_ventas_sel = hojas_v[0]
 
     info_v = datos_v["info_por_hoja"].get(hoja_ventas_sel) or next(iter(datos_v["info_por_hoja"].values()))
     rango_detectado = datos_v["rangos_por_hoja"].get(hoja_ventas_sel)
+    df_ventas_preview = datos_v["dfs_por_hoja"].get(hoja_ventas_sel)
     for adv in info_v["advertencias"]:
         st.warning(f"Ventas: {adv}")
 
@@ -490,9 +593,15 @@ if archivo_stock_up is not None:
                     f.write(archivo_stock_up.getbuffer())
                 hojas_s_list = prediccion.listar_hojas_excel(ruta_tmp_s)
                 info_s_por_hoja = {}
+                dfs_s_por_hoja = {}
                 for h_item in (hojas_s_list or [None]):
                     info_s_por_hoja[h_item] = prediccion.inspeccionar_tabla_excel(ruta_tmp_s, hoja=h_item)
-                cache_insp[key_s] = {"hojas": hojas_s_list, "info_por_hoja": info_s_por_hoja}
+                    dfs_s_por_hoja[h_item] = _leer_df_tabla(ruta_tmp_s, hoja=h_item)
+                cache_insp[key_s] = {
+                    "hojas": hojas_s_list,
+                    "info_por_hoja": info_s_por_hoja,
+                    "dfs_por_hoja": dfs_s_por_hoja,
+                }
 
     datos_s = cache_insp[key_s]
     hojas_s = datos_s["hojas"]
@@ -506,6 +615,7 @@ if archivo_stock_up is not None:
         hoja_stock_sel = hojas_s[0]
 
     info_s = datos_s["info_por_hoja"].get(hoja_stock_sel) or next(iter(datos_s["info_por_hoja"].values()))
+    df_stock_preview = datos_s["dfs_por_hoja"].get(hoja_stock_sel)
     for adv in info_s["advertencias"]:
         st.warning(f"Stock: {adv}")
 
@@ -529,6 +639,58 @@ if archivo_stock_up is not None:
                     key=f"conf_stock_{nonce}_{firma_s}_{item['campo']}",
                 )
                 mapeo_stock_final[item["campo"]] = elegida
+
+# --- FILTRO OPCIONAL POR PROVEEDOR Y/O CATEGORÍA ---
+proveedores_sel = []
+categorias_sel = []
+
+col_prov_v = mapeo_ventas_final.get("proveedor")
+col_cat_v = mapeo_ventas_final.get("categoria")
+col_prov_s = mapeo_stock_final.get("proveedor")
+col_cat_s = mapeo_stock_final.get("categoria")
+
+provs_disponibles = sorted(
+    set(_valores_unicos_columna(df_ventas_preview, col_prov_v))
+    | set(_valores_unicos_columna(df_stock_preview, col_prov_s))
+)
+cats_disponibles = sorted(
+    set(_valores_unicos_columna(df_ventas_preview, col_cat_v))
+    | set(_valores_unicos_columna(df_stock_preview, col_cat_s))
+)
+
+if df_ventas_preview is not None and (provs_disponibles or cats_disponibles):
+    st.markdown(
+        '<div class="rvp-step-title">1.1 Filtro opcional por Proveedor y/o Categoría (vacío = toda la información)</div>',
+        unsafe_allow_html=True,
+    )
+    col_seg1, col_seg2 = st.columns(2)
+    with col_seg1:
+        proveedores_sel = st.multiselect(
+            "Proveedor (opcional — si lo dejas vacío toma todos)",
+            options=provs_disponibles,
+            default=[],
+            help="Si eliges uno o más proveedores, se tomarán todos los datos de esos proveedores tanto en sucursales como en el CD.",
+            key=f"ms_proveedores_{nonce}",
+        )
+    with col_seg2:
+        categorias_sel = st.multiselect(
+            "Categoría (opcional — si lo dejas vacío toma todas)",
+            options=cats_disponibles,
+            default=[],
+            help="Si eliges una o más categorías, se tomarán todos los datos de esas categorías tanto en sucursales como en el CD.",
+            key=f"ms_categorias_{nonce}",
+        )
+
+    if proveedores_sel or categorias_sel:
+        partes_alcance = []
+        if proveedores_sel:
+            partes_alcance.append(f"**Proveedor:** {', '.join(proveedores_sel)}")
+        if categorias_sel:
+            partes_alcance.append(f"**Categoría:** {', '.join(categorias_sel)}")
+        st.info(
+            "Alcance segmentado activo (" + " | ".join(partes_alcance) + "). "
+            "Se aplicará tanto en **Ventas** como en **Stock (sucursales y CD)**."
+        )
 
 col_dias_mapeada = mapeo_stock_final.get("dias_reposicion") if archivo_stock_up is not None else None
 stock_trae_dias = bool(archivo_stock_up is not None and col_dias_mapeada)
@@ -680,14 +842,74 @@ if st.button(etiqueta_boton, type="primary", width="stretch"):
             with open(ruta_hist, "wb") as f:
                 f.write(archivo_hist_up.getbuffer())
 
+            hoja_v_ejec = hoja_ventas_sel
+            if proveedores_sel or categorias_sel:
+                df_v_raw = _leer_df_tabla(ruta_hist, hoja=hoja_ventas_sel)
+                df_v_filt = _filtrar_df_por_segmento(
+                    df_v_raw,
+                    col_prov=col_prov_v,
+                    col_cat=col_cat_v,
+                    provs_sel=proveedores_sel,
+                    cats_sel=categorias_sel,
+                    es_stock=False,
+                )
+                if df_v_filt.empty:
+                    st.session_state["procesando_en_curso"] = False
+                    st.error(
+                        "No se encontraron registros en **Ventas** para el Proveedor y/o Categoría seleccionados. "
+                        "Ajusta el filtro o déjalo vacío para procesar toda la información."
+                    )
+                    st.stop()
+
+                ruta_hist_filtrada = os.path.join(tmp_dir, "ventas_filtradas.xlsx")
+                _guardar_df_tabla(df_v_filt, ruta_hist_filtrada, nombre_hoja="Ventas")
+                ruta_hist = ruta_hist_filtrada
+                hoja_v_ejec = "Ventas"
+
             ruta_stock = None
+            hoja_s_ejec = hoja_stock_sel
             if archivo_stock_up is not None:
                 ext_st = os.path.splitext(archivo_stock_up.name)[1] or ".xlsx"
                 ruta_stock = os.path.join(tmp_dir, f"stock_actual_input{ext_st}")
                 with open(ruta_stock, "wb") as f:
                     f.write(archivo_stock_up.getbuffer())
 
-            ruta_salida = os.path.join(tmp_dir, nombre_salida)
+                if proveedores_sel or categorias_sel:
+                    df_s_raw = _leer_df_tabla(ruta_stock, hoja=hoja_stock_sel)
+                    df_s_filt = _filtrar_df_por_segmento(
+                        df_s_raw,
+                        col_prov=col_prov_s,
+                        col_cat=col_cat_s,
+                        provs_sel=proveedores_sel,
+                        cats_sel=categorias_sel,
+                        es_stock=True,
+                        col_local=mapeo_stock_final.get("local"),
+                    )
+                    if df_s_filt.empty:
+                        st.warning(
+                            "El archivo de **Stock** no arrojó filas para el filtro seleccionado; se calculará la necesidad bruta."
+                        )
+                        ruta_stock = None
+                        hoja_s_ejec = None
+                    else:
+                        ruta_stock_filtrada = os.path.join(tmp_dir, "stock_filtrado.xlsx")
+                        _guardar_df_tabla(df_s_filt, ruta_stock_filtrada, nombre_hoja="Stock")
+                        ruta_stock = ruta_stock_filtrada
+                        hoja_s_ejec = "Stock"
+
+            nombre_salida_final = nombre_salida
+            if proveedores_sel or categorias_sel:
+                sufijos = []
+                if proveedores_sel:
+                    sufijos.append("_".join(proveedores_sel[:2]))
+                if categorias_sel:
+                    sufijos.append("_".join(categorias_sel[:2]))
+                etiqueta_archivo = re.sub(r"[^A-Za-z0-9_-]+", "_", "_".join(sufijos)).strip("_")
+                if etiqueta_archivo:
+                    base_nom, ext_nom = os.path.splitext(nombre_salida)
+                    nombre_salida_final = f"{base_nom}_{etiqueta_archivo[:35]}{ext_nom}"
+
+            ruta_salida = os.path.join(tmp_dir, nombre_salida_final)
 
             kwargs_main = dict(
                 archivo_historico=ruta_hist,
@@ -698,8 +920,8 @@ if st.button(etiqueta_boton, type="primary", width="stretch"):
                 dias_reposicion_default=int(dias_rep_default),
                 mapeo_ventas=mapeo_ventas_final,
                 mapeo_stock=mapeo_stock_final,
-                hoja_ventas=hoja_ventas_sel,
-                hoja_stock=hoja_stock_sel,
+                hoja_ventas=hoja_v_ejec,
+                hoja_stock=hoja_s_ejec,
                 progress_callback=_cb_progreso,
             )
             if "ym_inicio_idx" in prediccion.main.__code__.co_varnames:
@@ -735,9 +957,19 @@ if st.button(etiqueta_boton, type="primary", width="stretch"):
             )
             df_matriz_res = pd.read_excel(ruta_salida, sheet_name=hoja_detalle) if hoja_detalle else pd.DataFrame()
 
+        alcance_resumen = "Toda la información subida"
+        if proveedores_sel or categorias_sel:
+            det_alc = []
+            if proveedores_sel:
+                det_alc.append(f"Proveedor: {', '.join(proveedores_sel)}")
+            if categorias_sel:
+                det_alc.append(f"Categoría: {', '.join(categorias_sel)}")
+            alcance_resumen = " | ".join(det_alc)
+
         st.session_state["resultado_plan"] = {
             "excel_bytes": excel_bytes,
-            "nombre_salida": nombre_salida,
+            "nombre_salida": nombre_salida_final,
+            "alcance": alcance_resumen,
             "df_global": df_global_res,
             "df_vm": df_vm_res,
             "df_matriz": df_matriz_res,
@@ -757,8 +989,9 @@ if res_guardado is not None:
     df_matriz_res = res_guardado.get("df_matriz", pd.DataFrame())
     excel_bytes = res_guardado["excel_bytes"]
     nombre_descarga = res_guardado["nombre_salida"]
+    alcance_mostrado = res_guardado.get("alcance", "Toda la información subida")
 
-    st.success("Cálculo completado. El archivo Excel consolidado está listo para descargar.")
+    st.success(f"Cálculo completado ({alcance_mostrado}). El archivo Excel consolidado está listo para descargar.")
 
     total_u_global = (
         float(df_global_res["compra_centralizada_cd"].sum())

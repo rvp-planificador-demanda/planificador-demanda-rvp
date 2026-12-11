@@ -1,11 +1,19 @@
 import hashlib
 import importlib
+import io
+import math
 import os
 import re
 import tempfile
+import numpy as np
 import streamlit as st
 import pandas as pd
 import matplotlib.pyplot as plt
+import openpyxl
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.utils import get_column_letter
+from openpyxl.formatting.rule import FormulaRule
+from openpyxl.chart import BarChart, Reference
 
 import prediccion
 importlib.reload(prediccion)
@@ -154,6 +162,675 @@ NOMBRES_MESES_ES = {
 }
 
 
+def _generar_plantilla_comprador_bytes(df_global: pd.DataFrame, df_detalle_local: pd.DataFrame, alcance_txt: str = "") -> bytes:
+    """
+    Genera en memoria un libro Excel (.xlsx) operativo para el comprador con 4 pestanas:
+      1. Orden_Compra_Global (vista principal con KPIs, semaforo y columna editable Pedido Final)
+      2. Resumen_Proveedores (consolidado dinamico por proveedor + grafico)
+      3. Orden_Por_Sucursal (reposicion por local con SUBTOTAL dinamico)
+      4. Auditoria_Modelo_Python (respaldo tecnico intacto)
+    """
+    FONT_FAMILY = "Calibri"
+    NAVY_DARK = "1B365D"
+    NAVY_MED = "2C5282"
+    TEAL_ACCENT = "0D9488"
+    SLATE_BG = "F1F5F9"
+    ZEBRA_BG = "F8FAFC"
+    BORDER_GRAY = "CBD5E1"
+    WHITE = "FFFFFF"
+    TEXT_DARK = "1E293B"
+    TEXT_MUTED = "64748B"
+
+    RED_BG, RED_TXT = "FEE2E2", "991B1B"
+    AMBER_BG, AMBER_TXT = "FEF3C7", "92400E"
+    GREEN_BG, GREEN_TXT = "DCFCE7", "166534"
+    GRAY_BG, GRAY_TXT = "F1F5F9", "475569"
+    INPUT_BG = "EFF6FF"
+
+    thin_side = Side(style="thin", color=BORDER_GRAY)
+    med_navy = Side(style="medium", color=NAVY_DARK)
+    double_bottom = Side(style="double", color=NAVY_DARK)
+
+    border_cell = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+    border_total = Border(top=med_navy, bottom=double_bottom, left=thin_side, right=thin_side)
+    border_kpi = Border(left=thin_side, right=thin_side, top=thin_side, bottom=med_navy)
+
+    fill_header = PatternFill("solid", fgColor=NAVY_DARK)
+    fill_subhdr = PatternFill("solid", fgColor=NAVY_MED)
+    fill_zebra = PatternFill("solid", fgColor=ZEBRA_BG)
+    fill_white = PatternFill("solid", fgColor=WHITE)
+    fill_kpi = PatternFill("solid", fgColor=SLATE_BG)
+    fill_total = PatternFill("solid", fgColor="E2E8F0")
+    fill_input = PatternFill("solid", fgColor=INPUT_BG)
+
+    font_title = Font(name=FONT_FAMILY, size=14, bold=True, color=WHITE)
+    font_subtitle = Font(name=FONT_FAMILY, size=10, italic=True, color="E2E8F0")
+    font_tbl_hdr = Font(name=FONT_FAMILY, size=10, bold=True, color=WHITE)
+    font_data = Font(name=FONT_FAMILY, size=10, bold=False, color=TEXT_DARK)
+    font_data_bold = Font(name=FONT_FAMILY, size=10, bold=True, color=TEXT_DARK)
+    font_muted = Font(name=FONT_FAMILY, size=10, italic=True, color=TEXT_MUTED)
+    font_kpi_lbl = Font(name=FONT_FAMILY, size=9, bold=True, color=TEXT_MUTED)
+    font_kpi_val = Font(name=FONT_FAMILY, size=14, bold=True, color=NAVY_DARK)
+    font_total = Font(name=FONT_FAMILY, size=10, bold=True, color=NAVY_DARK)
+
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+
+    # Preparar datos globales
+    has_global = df_global is not None and not df_global.empty
+    if has_global:
+        df_g = df_global.copy()
+        for col_num, default_v in [
+            ("demanda_red_mensual", 0.0),
+            ("necesidad_red_horizonte", 0.0),
+            ("stock_cadena_total", 0),
+            ("cobertura_cadena_dias", 0.0),
+            ("compra_centralizada_cd", 0.0),
+            ("costo_unitario", 0.0),
+            ("monto_compra_cd_est", 0.0),
+        ]:
+            if col_num not in df_g.columns:
+                df_g[col_num] = default_v
+            df_g[col_num] = pd.to_numeric(df_g[col_num], errors="coerce").fillna(default_v)
+
+        for col_txt, default_t in [
+            ("codigo", ""),
+            ("descripcion", ""),
+            ("proveedor", "Sin proveedor"),
+            ("estado_cd", "COMPRAR_CD"),
+        ]:
+            if col_txt not in df_g.columns:
+                df_g[col_txt] = default_t
+            df_g[col_txt] = df_g[col_txt].astype("string").fillna(default_t).str.strip().replace("", default_t)
+
+        df_g["compra_redondeada_u"] = df_g["compra_centralizada_cd"].apply(
+            lambda x: int(math.ceil(x)) if pd.notna(x) and x > 0 else 0
+        )
+
+        def _map_prioridad_cd(row):
+            if row["compra_redondeada_u"] <= 0:
+                if row["estado_cd"] == "SOBRE_STOCK_CADENA":
+                    return "NO PEDIR (Sobre-stock)"
+                return "NO PEDIR (Cubierto)"
+            if row["cobertura_cadena_dias"] <= 5:
+                return "URGENTE (< 5 días)"
+            elif row["cobertura_cadena_dias"] <= 10:
+                return "PRIORITARIO (5-10 días)"
+            return "NORMAL (> 10 días)"
+
+        df_g["prioridad"] = df_g.apply(_map_prioridad_cd, axis=1)
+        df_g["orden_grupo"] = np.where(df_g["compra_redondeada_u"] > 0, 0, 1)
+        df_g = df_g.sort_values(
+            by=["orden_grupo", "cobertura_cadena_dias", "monto_compra_cd_est"],
+            ascending=[True, True, False],
+        ).reset_index(drop=True)
+
+        # --- HOJA 1: Orden_Compra_Global ---
+        ws1 = wb.create_sheet("Orden_Compra_Global")
+        ws1.views.sheetView[0].showGridLines = True
+
+        ws1.merge_cells("A1:N1")
+        ws1["A1"] = "ORDEN DE COMPRA SUGERIDA — CADENA GLOBAL (VISTA OPERATIVA PARA COMPRADOR)"
+        ws1["A1"].font = font_title
+        ws1["A1"].fill = fill_header
+        ws1["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+        ws1.row_dimensions[1].height = 28
+
+        sub_txt = f"Alcance: {alcance_txt} | " if alcance_txt else ""
+        ws1.merge_cells("A2:N2")
+        ws1["A2"] = (
+            f"{sub_txt}Instrucción: Revise los ítems resaltados arriba, ajuste 'Pedido Final (u)' si aplica "
+            "y filtre por Proveedor."
+        )
+        ws1["A2"].font = font_subtitle
+        ws1["A2"].fill = fill_subhdr
+        ws1["A2"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+        ws1.row_dimensions[2].height = 20
+        ws1.row_dimensions[3].height = 8
+
+        start_row = 8
+        end_row = start_row + len(df_g) - 1
+
+        kpis = [
+            ("A4:B4", "A5:B5", "TOTAL SKUs ANALIZADOS", f"=COUNTA(A{start_row}:A{end_row})", "#,##0"),
+            ("C4:D4", "C5:D5", "SKUs A COMPRAR (PEDIDO > 0)", f'=COUNTIF(J{start_row}:J{end_row},">0")', "#,##0"),
+            ("E4:F4", "E5:F5", "UNIDADES SUGERIDAS (REDONDEADO)", f"=SUM(I{start_row}:I{end_row})", "#,##0"),
+            ("G4:H4", "G5:H5", "UNIDADES FINALES A PEDIR", f"=SUM(J{start_row}:J{end_row})", "#,##0"),
+            ("I4:K4", "I5:K5", "INVERSIÓN ESTIMADA PEDIDO ($)", f"=SUM(L{start_row}:L{end_row})", "$#,##0.00"),
+            ("L4:N4", "L5:N5", "ÍTEMS CRÍTICOS (URGENTE)", f'=COUNTIF(N{start_row}:N{end_row},"URGENTE*")', "#,##0"),
+        ]
+
+        ws1.row_dimensions[4].height = 18
+        ws1.row_dimensions[5].height = 24
+
+        for lbl_rng, val_rng, lbl_txt, formula_val, num_fmt in kpis:
+            ws1.merge_cells(lbl_rng)
+            ws1.merge_cells(val_rng)
+            tl_lbl = lbl_rng.split(":")[0]
+            tl_val = val_rng.split(":")[0]
+            ws1[tl_lbl] = lbl_txt
+            ws1[tl_lbl].font = font_kpi_lbl
+            ws1[tl_lbl].alignment = Alignment(horizontal="center", vertical="center")
+            ws1[tl_val] = formula_val
+            ws1[tl_val].font = font_kpi_val
+            ws1[tl_val].number_format = num_fmt
+            ws1[tl_val].alignment = Alignment(horizontal="center", vertical="center")
+
+            r1, c1 = openpyxl.utils.coordinate_to_tuple(lbl_rng.split(":")[0])
+            r2, c2 = openpyxl.utils.coordinate_to_tuple(val_rng.split(":")[1])
+            for r_k in range(r1, r2 + 1):
+                for c_k in range(c1, c2 + 1):
+                    cell_k = ws1.cell(r_k, c_k)
+                    cell_k.fill = fill_kpi
+                    cell_k.border = border_kpi
+
+        ws1.row_dimensions[6].height = 10
+
+        headers_g = [
+            "Código SKU",
+            "Descripción del Producto",
+            "Proveedor",
+            "Venta Mensual Est. (u)",
+            "Necesidad Horizonte (u)",
+            "Stock Actual Cadena (u)",
+            "Días Cobertura Actual",
+            "Sugerido Modelo (u)",
+            "Sugerido Entero (u)",
+            "Pedido Final (u) [Editable]",
+            "Costo Unitario ($)",
+            "Subtotal Compra ($)",
+            "Días Cobertura c/ Pedido",
+            "Prioridad / Acción",
+        ]
+
+        hdr_row = 7
+        ws1.row_dimensions[hdr_row].height = 28
+        for col_idx, h_text in enumerate(headers_g, 1):
+            cell = ws1.cell(hdr_row, col_idx, h_text)
+            cell.font = font_tbl_hdr
+            cell.fill = PatternFill("solid", fgColor=TEAL_ACCENT) if col_idx == 10 else fill_header
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            cell.border = border_cell
+
+        for idx, row in df_g.iterrows():
+            r = start_row + idx
+            ws1.row_dimensions[r].height = 21
+            is_buy = row["compra_redondeada_u"] > 0
+            row_fill = (fill_white if idx % 2 == 0 else fill_zebra) if is_buy else PatternFill("solid", fgColor="F8FAFC")
+            row_font = font_data if is_buy else font_muted
+
+            vals = [
+                row["codigo"],
+                row["descripcion"],
+                row["proveedor"],
+                round(float(row["demanda_red_mensual"]), 1),
+                round(float(row["necesidad_red_horizonte"]), 1),
+                int(round(float(row["stock_cadena_total"]))),
+                round(float(row["cobertura_cadena_dias"]), 1),
+                round(float(row["compra_centralizada_cd"]), 2),
+                int(row["compra_redondeada_u"]),
+                int(row["compra_redondeada_u"]),
+                round(float(row["costo_unitario"]), 2),
+                f"=J{r}*K{r}",
+                f"=IF(D{r}>0, ((F{r}+J{r})/D{r})*30, 0)",
+                row["prioridad"],
+            ]
+
+            for c_idx, val in enumerate(vals, 1):
+                cell = ws1.cell(r, c_idx, val)
+                cell.border = border_cell
+                cell.fill = fill_input if c_idx == 10 else row_fill
+                cell.font = font_data_bold if (c_idx in (1, 9, 10, 12) and is_buy) else row_font
+
+                if c_idx == 1:
+                    cell.alignment = Alignment(horizontal="center", vertical="center")
+                elif c_idx in (2, 3):
+                    cell.alignment = Alignment(horizontal="left", vertical="center")
+                elif c_idx == 14:
+                    cell.alignment = Alignment(horizontal="center", vertical="center")
+                else:
+                    cell.alignment = Alignment(horizontal="right", vertical="center")
+
+                if c_idx in (4, 5, 7, 13):
+                    cell.number_format = "#,##0.0"
+                elif c_idx == 8:
+                    cell.number_format = "#,##0.00"
+                elif c_idx in (6, 9, 10):
+                    cell.number_format = "#,##0"
+                elif c_idx in (11, 12):
+                    cell.number_format = "$#,##0.00"
+
+        tot_row = end_row + 1
+        ws1.row_dimensions[tot_row].height = 24
+        ws1.cell(tot_row, 1, "TOTAL").alignment = Alignment(horizontal="center", vertical="center")
+        ws1.cell(tot_row, 2, f'=COUNTA(A{start_row}:A{end_row})&" SKUs en catálogo"').alignment = Alignment(
+            horizontal="left", vertical="center"
+        )
+        ws1.cell(tot_row, 4, f"=SUM(D{start_row}:D{end_row})").number_format = "#,##0.0"
+        ws1.cell(tot_row, 5, f"=SUM(E{start_row}:E{end_row})").number_format = "#,##0.0"
+        ws1.cell(tot_row, 6, f"=SUM(F{start_row}:F{end_row})").number_format = "#,##0"
+        ws1.cell(tot_row, 8, f"=SUM(H{start_row}:H{end_row})").number_format = "#,##0.00"
+        ws1.cell(tot_row, 9, f"=SUM(I{start_row}:I{end_row})").number_format = "#,##0"
+        ws1.cell(tot_row, 10, f"=SUM(J{start_row}:J{end_row})").number_format = "#,##0"
+        ws1.cell(tot_row, 12, f"=SUM(L{start_row}:L{end_row})").number_format = "$#,##0.00"
+
+        for c_idx in range(1, 15):
+            c = ws1.cell(tot_row, c_idx)
+            c.font = font_total
+            c.fill = fill_total
+            c.border = border_total
+
+        ws1.conditional_formatting.add(
+            f"N{start_row}:N{end_row}",
+            FormulaRule(
+                formula=[f'LEFT(N{start_row},7)="URGENTE"'],
+                fill=PatternFill("solid", fgColor=RED_BG),
+                font=Font(name=FONT_FAMILY, size=10, bold=True, color=RED_TXT),
+            ),
+        )
+        ws1.conditional_formatting.add(
+            f"N{start_row}:N{end_row}",
+            FormulaRule(
+                formula=[f'LEFT(N{start_row},11)="PRIORITARIO"'],
+                fill=PatternFill("solid", fgColor=AMBER_BG),
+                font=Font(name=FONT_FAMILY, size=10, bold=True, color=AMBER_TXT),
+            ),
+        )
+        ws1.conditional_formatting.add(
+            f"N{start_row}:N{end_row}",
+            FormulaRule(
+                formula=[f'LEFT(N{start_row},6)="NORMAL"'],
+                fill=PatternFill("solid", fgColor=GREEN_BG),
+                font=Font(name=FONT_FAMILY, size=10, bold=True, color=GREEN_TXT),
+            ),
+        )
+        ws1.conditional_formatting.add(
+            f"N{start_row}:N{end_row}",
+            FormulaRule(
+                formula=[f'LEFT(N{start_row},8)="NO PEDIR"'],
+                fill=PatternFill("solid", fgColor=GRAY_BG),
+                font=Font(name=FONT_FAMILY, size=10, italic=True, color=GRAY_TXT),
+            ),
+        )
+
+        ws1.freeze_panes = f"C{start_row}"
+        ws1.auto_filter.ref = f"A{hdr_row}:N{end_row}"
+
+        col_widths_g = {
+            1: 13, 2: 36, 3: 27, 4: 16, 5: 15, 6: 16, 7: 15,
+            8: 15, 9: 15, 10: 18, 11: 15, 12: 17, 13: 16, 14: 24,
+        }
+        for c_idx, width in col_widths_g.items():
+            ws1.column_dimensions[get_column_letter(c_idx)].width = width
+
+        # --- HOJA 2: Resumen_Proveedores ---
+        ws2 = wb.create_sheet("Resumen_Proveedores")
+        ws2.views.sheetView[0].showGridLines = True
+
+        ws2.merge_cells("A1:G1")
+        ws2["A1"] = "RESUMEN DE COMPRA POR PROVEEDOR — LISTO PARA GENERAR ÓRDENES DE COMPRA"
+        ws2["A1"].font = font_title
+        ws2["A1"].fill = fill_header
+        ws2["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+        ws2.row_dimensions[1].height = 28
+
+        ws2.merge_cells("A2:G2")
+        ws2["A2"] = (
+            "Consolidado dinámico vinculado a 'Orden_Compra_Global' "
+            "(se actualiza automáticamente si ajustas 'Pedido Final (u)')."
+        )
+        ws2["A2"].font = font_subtitle
+        ws2["A2"].fill = fill_subhdr
+        ws2["A2"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+        ws2.row_dimensions[2].height = 20
+        ws2.row_dimensions[3].height = 10
+
+        prov_headers = [
+            "Proveedor",
+            "Total SKUs Catálogo",
+            "SKUs a Pedir (>0)",
+            "Unidades Sugeridas (u)",
+            "Unidades Finales a Pedir (u)",
+            "Monto Total Compra ($)",
+            "% Participación ($)",
+        ]
+        ws2.row_dimensions[4].height = 26
+        for idx, h in enumerate(prov_headers, 1):
+            cell = ws2.cell(4, idx, h)
+            cell.font = font_tbl_hdr
+            cell.fill = fill_header
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            cell.border = border_cell
+
+        proveedores_list = sorted(df_g["proveedor"].unique())
+        p_start = 5
+        p_end = p_start + len(proveedores_list) - 1
+        p_tot = p_end + 1
+
+        for idx, prov in enumerate(proveedores_list):
+            r = p_start + idx
+            ws2.row_dimensions[r].height = 22
+            rf = fill_white if idx % 2 == 0 else fill_zebra
+            ws2.cell(r, 1, prov).alignment = Alignment(horizontal="left", vertical="center")
+            ws2.cell(r, 2, f"=COUNTIF(Orden_Compra_Global!$C${start_row}:$C${end_row}, A{r})").number_format = "#,##0"
+            ws2.cell(
+                r, 3, f'=COUNTIFS(Orden_Compra_Global!$C${start_row}:$C${end_row}, A{r}, Orden_Compra_Global!$J${start_row}:$J${end_row}, ">0")'
+            ).number_format = "#,##0"
+            ws2.cell(r, 4, f"=SUMIF(Orden_Compra_Global!$C${start_row}:$C${end_row}, A{r}, Orden_Compra_Global!$I${start_row}:$I${end_row})").number_format = "#,##0"
+            ws2.cell(r, 5, f"=SUMIF(Orden_Compra_Global!$C${start_row}:$C${end_row}, A{r}, Orden_Compra_Global!$J${start_row}:$J${end_row})").number_format = "#,##0"
+            ws2.cell(r, 6, f"=SUMIF(Orden_Compra_Global!$C${start_row}:$C${end_row}, A{r}, Orden_Compra_Global!$L${start_row}:$L${end_row})").number_format = "$#,##0.00"
+            ws2.cell(r, 7, f"=IF($F${p_tot}>0, F{r}/$F${p_tot}, 0)").number_format = "0.0%"
+
+            for c_i in range(1, 8):
+                c = ws2.cell(r, c_i)
+                c.font = font_data_bold if c_i in (1, 6) else font_data
+                c.fill = rf
+                c.border = border_cell
+                if c_i > 1:
+                    c.alignment = Alignment(horizontal="right", vertical="center")
+
+        ws2.row_dimensions[p_tot].height = 24
+        ws2.cell(p_tot, 1, "TOTAL GENERAL").alignment = Alignment(horizontal="left", vertical="center")
+        ws2.cell(p_tot, 2, f"=SUM(B{p_start}:B{p_end})").number_format = "#,##0"
+        ws2.cell(p_tot, 3, f"=SUM(C{p_start}:C{p_end})").number_format = "#,##0"
+        ws2.cell(p_tot, 4, f"=SUM(D{p_start}:D{p_end})").number_format = "#,##0"
+        ws2.cell(p_tot, 5, f"=SUM(E{p_start}:E{p_end})").number_format = "#,##0"
+        ws2.cell(p_tot, 6, f"=SUM(F{p_start}:F{p_end})").number_format = "$#,##0.00"
+        ws2.cell(p_tot, 7, f"=SUM(G{p_start}:G{p_end})").number_format = "0.0%"
+
+        for c_i in range(1, 8):
+            c = ws2.cell(p_tot, c_i)
+            c.font = font_total
+            c.fill = fill_total
+            c.border = border_total
+            if c_i > 1:
+                c.alignment = Alignment(horizontal="right", vertical="center")
+
+        if len(proveedores_list) >= 1:
+            chart = BarChart()
+            chart.type = "col"
+            chart.style = 10
+            chart.title = "Inversión Estimada de Compra por Proveedor ($)"
+            chart.y_axis.title = "Monto ($)"
+            chart.x_axis.title = "Proveedor"
+            chart.legend = None
+            data_ref = Reference(ws2, min_col=6, min_row=4, max_row=p_end)
+            cats_ref = Reference(ws2, min_col=1, min_row=p_start, max_row=p_end)
+            chart.add_data(data_ref, titles_from_data=True)
+            chart.set_categories(cats_ref)
+            chart.width = 18
+            chart.height = 10
+            ws2.add_chart(chart, f"A{p_tot + 3}")
+
+        col_widths_p = {1: 30, 2: 18, 3: 18, 4: 20, 5: 22, 6: 22, 7: 18}
+        for c_idx, width in col_widths_p.items():
+            ws2.column_dimensions[get_column_letter(c_idx)].width = width
+
+    # --- HOJA 3: Orden_Por_Sucursal ---
+    has_local = df_detalle_local is not None and not df_detalle_local.empty
+    if has_local:
+        df_d = df_detalle_local.copy()
+        for col_num, default_v in [
+            ("pronostico", 0.0),
+            ("dias_reposicion", 30),
+            ("demanda_objetivo_periodo", 0.0),
+            ("stock_actual", 0),
+            ("dias_cobertura_est", 0.0),
+            ("compra_sugerida", 0.0),
+            ("costo_unitario", 0.0),
+            ("monto_compra_est", 0.0),
+        ]:
+            if col_num not in df_d.columns:
+                df_d[col_num] = default_v
+            df_d[col_num] = pd.to_numeric(df_d[col_num], errors="coerce").fillna(default_v)
+
+        for col_txt, default_t in [
+            ("local", "Sucursal Principal"),
+            ("codigo", ""),
+            ("descripcion", ""),
+            ("proveedor", "Sin proveedor"),
+            ("estado_inventario", "COMPRAR"),
+        ]:
+            if col_txt not in df_d.columns:
+                df_d[col_txt] = default_t
+            df_d[col_txt] = df_d[col_txt].astype("string").fillna(default_t).str.strip().replace("", default_t)
+
+        df_d["compra_redondeada_u"] = df_d["compra_sugerida"].apply(
+            lambda x: int(math.ceil(x)) if pd.notna(x) and x > 0 else 0
+        )
+
+        def _map_prioridad_loc(row):
+            if row["compra_redondeada_u"] <= 0:
+                if row["estado_inventario"] == "SOBRE_STOCK":
+                    return "NO PEDIR (Sobre-stock)"
+                elif row["estado_inventario"] == "SIN_VENTA_SIN_STOCK":
+                    return "NO PEDIR (Sin rotación)"
+                return "NO PEDIR (Cubierto)"
+            if row["dias_cobertura_est"] <= 3:
+                return "URGENTE (<= 3 días)"
+            elif row["dias_cobertura_est"] <= 7:
+                return "PRIORITARIO (4-7 días)"
+            return "NORMAL (> 7 días)"
+
+        df_d["prioridad"] = df_d.apply(_map_prioridad_loc, axis=1)
+        df_d["orden_grupo"] = np.where(df_d["compra_redondeada_u"] > 0, 0, 1)
+        df_d = df_d.sort_values(
+            by=["local", "orden_grupo", "dias_cobertura_est", "monto_compra_est"],
+            ascending=[True, True, True, False],
+        ).reset_index(drop=True)
+
+        ws3 = wb.create_sheet("Orden_Por_Sucursal")
+        ws3.views.sheetView[0].showGridLines = True
+
+        ws3.merge_cells("A1:N1")
+        ws3["A1"] = "REPOSICIÓN SUGERIDA POR SUCURSAL — VISTA OPERATIVA POR LOCAL"
+        ws3["A1"].font = font_title
+        ws3["A1"].fill = fill_header
+        ws3["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+        ws3.row_dimensions[1].height = 28
+
+        ws3.merge_cells("A2:N2")
+        ws3["A2"] = (
+            "Use el filtro de la columna 'Sucursal' o 'Proveedor' para despachar o pedir por punto de venta "
+            "(los totales inferiores usan SUBTOTAL dinámico)."
+        )
+        ws3["A2"].font = font_subtitle
+        ws3["A2"].fill = fill_subhdr
+        ws3["A2"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+        ws3.row_dimensions[2].height = 20
+        ws3.row_dimensions[3].height = 8
+
+        headers_loc = [
+            "Sucursal",
+            "Código SKU",
+            "Descripción del Producto",
+            "Proveedor",
+            "Pronóstico Mes (u)",
+            "Días Reposición",
+            "Demanda Objetivo (u)",
+            "Stock Actual (u)",
+            "Días Cobertura Actual",
+            "Sugerido Entero (u)",
+            "Pedido Final (u) [Editable]",
+            "Costo Unitario ($)",
+            "Subtotal Compra ($)",
+            "Prioridad / Estado",
+        ]
+
+        hdr_loc_row = 4
+        start_loc_row = 5
+        end_loc_row = start_loc_row + len(df_d) - 1
+
+        ws3.row_dimensions[hdr_loc_row].height = 28
+        for c_idx, h_text in enumerate(headers_loc, 1):
+            cell = ws3.cell(hdr_loc_row, c_idx, h_text)
+            cell.font = font_tbl_hdr
+            cell.fill = PatternFill("solid", fgColor=TEAL_ACCENT) if c_idx == 11 else fill_header
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            cell.border = border_cell
+
+        for idx, row in df_d.iterrows():
+            r = start_loc_row + idx
+            ws3.row_dimensions[r].height = 20
+            is_buy = row["compra_redondeada_u"] > 0
+            rf = (fill_white if idx % 2 == 0 else fill_zebra) if is_buy else PatternFill("solid", fgColor="F8FAFC")
+            rfont = font_data if is_buy else font_muted
+
+            vals = [
+                row["local"],
+                row["codigo"],
+                row["descripcion"],
+                row["proveedor"],
+                round(float(row["pronostico"]), 1),
+                int(round(float(row["dias_reposicion"]))),
+                round(float(row["demanda_objetivo_periodo"]), 1),
+                int(round(float(row["stock_actual"]))),
+                round(float(row["dias_cobertura_est"]), 1),
+                int(row["compra_redondeada_u"]),
+                int(row["compra_redondeada_u"]),
+                round(float(row["costo_unitario"]), 2),
+                f"=K{r}*L{r}",
+                row["prioridad"],
+            ]
+
+            for c_idx, val in enumerate(vals, 1):
+                cell = ws3.cell(r, c_idx, val)
+                cell.border = border_cell
+                cell.fill = fill_input if c_idx == 11 else rf
+                cell.font = font_data_bold if (c_idx in (1, 2, 10, 11, 13) and is_buy) else rfont
+
+                if c_idx in (1, 2, 6, 14):
+                    cell.alignment = Alignment(horizontal="center", vertical="center")
+                elif c_idx in (3, 4):
+                    cell.alignment = Alignment(horizontal="left", vertical="center")
+                else:
+                    cell.alignment = Alignment(horizontal="right", vertical="center")
+
+                if c_idx in (5, 7, 9):
+                    cell.number_format = "#,##0.0"
+                elif c_idx in (6, 8, 10, 11):
+                    cell.number_format = "#,##0"
+                elif c_idx in (12, 13):
+                    cell.number_format = "$#,##0.00"
+
+        tot_loc_row = end_loc_row + 1
+        ws3.row_dimensions[tot_loc_row].height = 24
+        ws3.cell(tot_loc_row, 1, "TOTAL").alignment = Alignment(horizontal="center", vertical="center")
+        ws3.cell(tot_loc_row, 3, f'=SUBTOTAL(3, B{start_loc_row}:B{end_loc_row})&" registros visibles"').alignment = Alignment(
+            horizontal="left", vertical="center"
+        )
+        ws3.cell(tot_loc_row, 5, f"=SUBTOTAL(9, E{start_loc_row}:E{end_loc_row})").number_format = "#,##0.0"
+        ws3.cell(tot_loc_row, 7, f"=SUBTOTAL(9, G{start_loc_row}:G{end_loc_row})").number_format = "#,##0.0"
+        ws3.cell(tot_loc_row, 8, f"=SUBTOTAL(9, H{start_loc_row}:H{end_loc_row})").number_format = "#,##0"
+        ws3.cell(tot_loc_row, 10, f"=SUBTOTAL(9, J{start_loc_row}:J{end_loc_row})").number_format = "#,##0"
+        ws3.cell(tot_loc_row, 11, f"=SUBTOTAL(9, K{start_loc_row}:K{end_loc_row})").number_format = "#,##0"
+        ws3.cell(tot_loc_row, 13, f"=SUBTOTAL(9, M{start_loc_row}:M{end_loc_row})").number_format = "$#,##0.00"
+
+        for c_idx in range(1, 15):
+            c = ws3.cell(tot_loc_row, c_idx)
+            c.font = font_total
+            c.fill = fill_total
+            c.border = border_total
+
+        ws3.conditional_formatting.add(
+            f"N{start_loc_row}:N{end_loc_row}",
+            FormulaRule(
+                formula=[f'LEFT(N{start_loc_row},7)="URGENTE"'],
+                fill=PatternFill("solid", fgColor=RED_BG),
+                font=Font(name=FONT_FAMILY, size=10, bold=True, color=RED_TXT),
+            ),
+        )
+        ws3.conditional_formatting.add(
+            f"N{start_loc_row}:N{end_loc_row}",
+            FormulaRule(
+                formula=[f'LEFT(N{start_loc_row},11)="PRIORITARIO"'],
+                fill=PatternFill("solid", fgColor=AMBER_BG),
+                font=Font(name=FONT_FAMILY, size=10, bold=True, color=AMBER_TXT),
+            ),
+        )
+        ws3.conditional_formatting.add(
+            f"N{start_loc_row}:N{end_loc_row}",
+            FormulaRule(
+                formula=[f'LEFT(N{start_loc_row},6)="NORMAL"'],
+                fill=PatternFill("solid", fgColor=GREEN_BG),
+                font=Font(name=FONT_FAMILY, size=10, bold=True, color=GREEN_TXT),
+            ),
+        )
+        ws3.conditional_formatting.add(
+            f"N{start_loc_row}:N{end_loc_row}",
+            FormulaRule(
+                formula=[f'LEFT(N{start_loc_row},8)="NO PEDIR"'],
+                fill=PatternFill("solid", fgColor=GRAY_BG),
+                font=Font(name=FONT_FAMILY, size=10, italic=True, color=GRAY_TXT),
+            ),
+        )
+
+        ws3.freeze_panes = f"D{start_loc_row}"
+        ws3.auto_filter.ref = f"A{hdr_loc_row}:N{end_loc_row}"
+
+        col_widths_loc = {
+            1: 15, 2: 12, 3: 35, 4: 26, 5: 15, 6: 13, 7: 16,
+            8: 15, 9: 15, 10: 15, 11: 18, 12: 15, 13: 17, 14: 24,
+        }
+        for c_idx, width in col_widths_loc.items():
+            ws3.column_dimensions[get_column_letter(c_idx)].width = width
+
+        # --- HOJA 4: Auditoria_Modelo_Python ---
+        ws4 = wb.create_sheet("Auditoria_Modelo_Python")
+        ws4.views.sheetView[0].showGridLines = True
+
+        df_aud = df_detalle_local.copy()
+        if "categoria" in df_aud.columns and df_aud["categoria"].isna().all():
+            df_aud = df_aud.drop(columns=["categoria"])
+
+        max_col_aud = max(len(df_aud.columns), 1)
+        end_col_ltr = get_column_letter(max_col_aud)
+
+        ws4.merge_cells(f"A1:{end_col_ltr}1")
+        ws4["A1"] = "AUDITORÍA TÉCNICA DEL MODELO — HISTÓRICO, CV LIMPIO, REGÍMENES Y SESGOS"
+        ws4["A1"].font = font_title
+        ws4["A1"].fill = fill_header
+        ws4["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+        ws4.row_dimensions[1].height = 26
+
+        ws4.merge_cells(f"A2:{end_col_ltr}2")
+        ws4["A2"] = "Hoja de respaldo técnico para analistas y consultoría (no requiere manipulación por parte del comprador)."
+        ws4["A2"].font = font_subtitle
+        ws4["A2"].fill = fill_subhdr
+        ws4["A2"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+        ws4.row_dimensions[2].height = 19
+
+        aud_hdr_row = 4
+        ws4.row_dimensions[aud_hdr_row].height = 24
+        for c_idx, col_name in enumerate(df_aud.columns, 1):
+            c = ws4.cell(aud_hdr_row, c_idx, col_name)
+            c.font = font_tbl_hdr
+            c.fill = fill_header
+            c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            c.border = border_cell
+
+        for r_offset, (_, row) in enumerate(df_aud.iterrows()):
+            r = aud_hdr_row + 1 + r_offset
+            ws4.row_dimensions[r].height = 19
+            rf = fill_white if r_offset % 2 == 0 else fill_zebra
+            for c_idx, val in enumerate(row.values, 1):
+                v = None if pd.isna(val) else val
+                c = ws4.cell(r, c_idx, v)
+                c.font = font_data
+                c.fill = rf
+                c.border = border_cell
+
+        ws4.freeze_panes = f"E{aud_hdr_row + 1}"
+        ws4.auto_filter.ref = f"A{aud_hdr_row}:{end_col_ltr}{aud_hdr_row + len(df_aud)}"
+
+        for c_idx, col_name in enumerate(df_aud.columns, 1):
+            ws4.column_dimensions[get_column_letter(c_idx)].width = max(13, min(32, len(str(col_name)) + 4))
+
+    buffer = io.BytesIO()
+    wb.save(buffer)
+    return buffer.getvalue()
+
+
 def _leer_df_tabla(ruta_archivo, hoja=None):
     ext = os.path.splitext(ruta_archivo)[1].lower()
     if ext in (".xlsx", ".xls"):
@@ -232,8 +909,6 @@ def _filtrar_df_por_segmento(
                 m_prov = m_prov | (es_cd_mask & (s_prov == ""))
             mask = mask & m_prov
         else:
-            # Si el archivo no tiene columna proveedor pero se pidió filtrar por proveedor,
-            # en ventas queda vacío y en stock solo conserva filas de CD si existen.
             mask = mask & (es_cd_mask if es_stock else False)
 
     if cats_sel:
@@ -407,7 +1082,7 @@ def _formatear_opcion_desplegable(col_nombre, muestras_dict):
     ejemplos = muestras_dict.get(col_nombre, [])
     if ejemplos:
         txt_ej = ", ".join(str(x) for x in ejemplos[:2])
-        return f"{col_nombre}  (ej: {txt_ej})"
+        return f"{col_nombre} (ej: {txt_ej})"
     return col_nombre
 
 
@@ -445,6 +1120,7 @@ with st.sidebar:
         "- Compra global costeada de cadena\n"
         "- Ventas globales mensuales ($ y u)\n"
         "- Respaldo desglosado por local\n"
+        "- Plantilla operativa para comprador\n"
         "- Mapeo flexible de columnas ERP\n"
         "- Alertas de sobre-stock y sin rotación"
     )
@@ -966,9 +1642,20 @@ if st.button(etiqueta_boton, type="primary", width="stretch"):
                 det_alc.append(f"Categoría: {', '.join(categorias_sel)}")
             alcance_resumen = " | ".join(det_alc)
 
+        # Generar adicionalmente el Excel operativo en formato Plantilla para el Comprador
+        plantilla_comprador_bytes = _generar_plantilla_comprador_bytes(
+            df_global=df_global_res,
+            df_detalle_local=df_matriz_res,
+            alcance_txt=alcance_resumen,
+        )
+        base_nom_out, ext_nom_out = os.path.splitext(nombre_salida_final)
+        nombre_plantilla_comprador = f"Plantilla_Comprador_{base_nom_out}{ext_nom_out}"
+
         st.session_state["resultado_plan"] = {
             "excel_bytes": excel_bytes,
             "nombre_salida": nombre_salida_final,
+            "plantilla_comprador_bytes": plantilla_comprador_bytes,
+            "nombre_plantilla_comprador": nombre_plantilla_comprador,
             "alcance": alcance_resumen,
             "df_global": df_global_res,
             "df_vm": df_vm_res,
@@ -989,9 +1676,11 @@ if res_guardado is not None:
     df_matriz_res = res_guardado.get("df_matriz", pd.DataFrame())
     excel_bytes = res_guardado["excel_bytes"]
     nombre_descarga = res_guardado["nombre_salida"]
+    plantilla_comprador_bytes = res_guardado.get("plantilla_comprador_bytes")
+    nombre_plantilla_comprador = res_guardado.get("nombre_plantilla_comprador", f"Plantilla_Comprador_{nombre_descarga}")
     alcance_mostrado = res_guardado.get("alcance", "Toda la información subida")
 
-    st.success(f"Cálculo completado ({alcance_mostrado}). El archivo Excel consolidado está listo para descargar.")
+    st.success(f"Cálculo completado ({alcance_mostrado}). Los archivos Excel están listos para descargar.")
 
     total_u_global = (
         float(df_global_res["compra_centralizada_cd"].sum())
@@ -1020,15 +1709,28 @@ if res_guardado is not None:
     m3.metric("Valor inventario cadena ($)", f"${valor_stock_global:,.2f}")
     m4.metric("Venta histórica costeada ($)", f"${vta_hist_global_usd:,.2f}")
 
-    st.download_button(
-        label="Descargar Excel completo (Resumen, Compra Global, Ventas Mensuales y Respaldo Local)",
-        data=excel_bytes,
-        file_name=nombre_descarga,
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        type="primary",
-        width="stretch",
-        key="btn_descargar_excel_persistente",
-    )
+    col_dl1, col_dl2 = st.columns(2)
+    with col_dl1:
+        st.download_button(
+            label="Descargar Reporte Técnico Completo (Resumen, Compra Global, Ventas y Local)",
+            data=excel_bytes,
+            file_name=nombre_descarga,
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            type="primary",
+            width="stretch",
+            key="btn_descargar_excel_persistente",
+        )
+    with col_dl2:
+        if plantilla_comprador_bytes:
+            st.download_button(
+                label="Descargar Plantilla Operativa para Comprador (Orden Editable + Proveedores)",
+                data=plantilla_comprador_bytes,
+                file_name=nombre_plantilla_comprador,
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                type="primary",
+                width="stretch",
+                key="btn_descargar_plantilla_comprador",
+            )
 
     if not df_global_res.empty:
         st.markdown('<div class="rvp-step-title">Compra global costeada para la cadena (muestra primeras 200 filas)</div>', unsafe_allow_html=True)

@@ -1,4 +1,3 @@
-import os
 import re
 import math
 import numpy as np
@@ -88,7 +87,7 @@ def smape(real, predicho):
     errores = []
     for y, yhat in zip(real, predicho):
         denom = abs(y) + abs(yhat)
-        errores.append((200.0 * abs(y - yhat) / denom) if denom > 1e-9 else 0.0)
+        errores.append((200.0 - abs(y - yhat) / denom) if denom > 1e-9 else 0.0)
     return media(errores)
 
 
@@ -129,7 +128,12 @@ def _es_ubicacion_cd(nombre_local):
     txt = str(nombre_local or "").strip().lower()
     if not txt:
         return False
-    return bool(re.search(r"\b(cd|matriz|cedi|centro de distribucion|centro de distribución|bodega central|bodega matriz)\b", txt))
+    return bool(
+        re.search(
+            r"\b(cd|matriz|cedi|centro de distribucion|centro de distribución|bodega central|bodega matriz)\b",
+            txt,
+        )
+    )
 
 
 def _es_rubro_no_inventariable(texto):
@@ -160,7 +164,7 @@ def predecir_poca_actividad(cantidades):
             "regimen": "SIN_VENTAS_HISTORICAS",
             "pronostico": 0.0,
             "rango_80": (0.0, 0.0),
-            "nota": "Sin ventas positivas en el historial"
+            "nota": "Sin ventas positivas en el historial",
         }
 
     vals_activos = [cantidades[i] for i in positivos_idx]
@@ -177,7 +181,7 @@ def predecir_poca_actividad(cantidades):
             "regimen": f"NUEVO_O_RECIENTE ({n_activos}/{n} activos)",
             "pronostico": round(pron, 2),
             "rango_80": (round(max(0.0, pron - 1.28 * sigma), 2), round(pron + 1.28 * sigma, 2)),
-            "nota": "Producto reciente/lanzamiento: estimado sobre ventas activas amortiguadas"
+            "nota": "Producto reciente/lanzamiento: estimado sobre ventas activas amortiguadas",
         }
 
     z_hat = 0.65 * mediana(vals_activos) + 0.35 * media(vals_activos)
@@ -193,7 +197,7 @@ def predecir_poca_actividad(cantidades):
         "regimen": f"INTERMITENTE_O_ESTANCADO ({n_activos}/{n} activos)",
         "pronostico": round(pron, 2),
         "rango_80": (round(max(0.0, pron - 1.28 * sigma), 2), round(pron + 1.28 * sigma, 2)),
-        "nota": "Baja rotacion/intermitente: tamano de venta x frecuencia ajustada"
+        "nota": "Baja rotacion/intermitente: tamano de venta x frecuencia ajustada",
     }
 
 
@@ -481,7 +485,11 @@ def _pronostico_ensamble_dado_umbral(anios, meses, cantidades, umbral_cv, horizo
         "meses_activos": n_activos,
         "cv_limpio_pct": round(cv_limpio * 100.0, 2),
         "umbral_cv_usado": round(umbral_cv * 100.0, 1),
-        "regimen": f"ALTA VARIABILIDAD (CV limpio > {umbral_cv*100:.0f}%)" if es_alta_var else f"MODERADO/ESTABLE (CV limpio <= {umbral_cv*100:.0f}%)",
+        "regimen": (
+            f"ALTA VARIABILIDAD (CV limpio > {umbral_cv*100:.0f}%)"
+            if es_alta_var
+            else f"MODERADO/ESTABLE (CV limpio <= {umbral_cv*100:.0f}%)"
+        ),
         "pronostico": round(pronostico, 2),
         "rango_80": (round(p10, 2), round(p90, 2)),
         "smape_bt_pct": smape_ens,
@@ -522,8 +530,32 @@ def seleccionar_mejor_umbral_cv(series_preparadas, candidatos=UMBRALES_CV_CANDID
 
 
 # ==============================================================================
-# 4. EVALUACIÓN DE INVENTARIO, COMPRA GLOBAL COSTEADA Y VENTAS MENSUALES
+# 4. EVALUACIÓN DE INVENTARIO, MÍNIMOS/MÁXIMOS, COMPRA GLOBAL Y VENTAS MENSUALES
 # ==============================================================================
+
+def _calcular_niveles_min_max(pronostico_mensual, rango_80, dias_reposicion, sin_rotacion=False):
+    """
+    Calcula stock de seguridad, stock mínimo y stock máximo coherentes con la
+    demanda proyectada en el horizonte (dias_reposicion) y la dispersión (rango_80).
+    """
+    pron_m = max(0.0, float(pronostico_mensual or 0.0))
+    dias_rep = max(1.0, float(dias_reposicion or 30.0))
+    demanda_periodo = pron_m * (dias_rep / 30.0)
+
+    if sin_rotacion or pron_m <= 1e-6:
+        return 0.0, 0.0, 0.0
+
+    p90_aprox = max(pron_m, float((rango_80 or (pron_m, pron_m))[1] or pron_m))
+    colchon_rango = max(0.0, (p90_aprox - pron_m) * (dias_rep / 30.0) * 0.5)
+    piso_seguridad = 0.20 * demanda_periodo
+
+    stock_seguridad = round(max(colchon_rango, piso_seguridad), 2)
+    stock_minimo = round(demanda_periodo + stock_seguridad, 2)
+    holgura_max = max(demanda_periodo, 0.50 * stock_minimo)
+    stock_maximo = round(stock_minimo + holgura_max, 2)
+
+    return stock_seguridad, stock_minimo, stock_maximo
+
 
 def evaluar_inventario(pronostico_mensual, rango_80, stock_actual, dias_reposicion, n_activos, cantidades):
     stock_q = max(0.0, float(stock_actual))
@@ -539,15 +571,26 @@ def evaluar_inventario(pronostico_mensual, rango_80, stock_actual, dias_reposici
             break
 
     dias_cobertura = (stock_q / demanda_diaria) if demanda_diaria > 1e-6 else (999.0 if stock_q > 0 else 0.0)
+    sin_rotacion = bool(n_activos == 0 or (pronostico_mensual <= 0.01 and ceros_finales >= 3))
 
-    if n_activos == 0 or (pronostico_mensual <= 0.01 and ceros_finales >= 3):
+    stock_seg, stock_min, stock_max = _calcular_niveles_min_max(
+        pronostico_mensual=pronostico_mensual,
+        rango_80=rango_80,
+        dias_reposicion=dias_rep,
+        sin_rotacion=sin_rotacion,
+    )
+
+    if sin_rotacion:
         estado = "SIN_VENTA_CON_STOCK" if stock_q > 0 else "SIN_VENTA_SIN_STOCK"
         return {
             "demanda_objetivo_periodo": round(demanda_periodo, 2),
+            "stock_seguridad": stock_seg,
+            "stock_minimo": stock_min,
+            "stock_maximo": stock_max,
             "compra_sugerida": 0.0,
             "dias_cobertura_est": round(dias_cobertura, 1),
             "estado_inventario": estado,
-            "accion_recomendada": "Revisar rotacion / liquidar o suspender abastecimiento" if stock_q > 0 else "No abastecer"
+            "accion_recomendada": "Revisar rotacion / liquidar o suspender abastecimiento" if stock_q > 0 else "No abastecer",
         }
 
     p90_aprox = rango_80[1]
@@ -558,29 +601,38 @@ def evaluar_inventario(pronostico_mensual, rango_80, stock_actual, dias_reposici
         exceso_est = round(max(0.0, stock_q - objetivo_stock), 1)
         return {
             "demanda_objetivo_periodo": round(demanda_periodo, 2),
+            "stock_seguridad": stock_seg,
+            "stock_minimo": stock_min,
+            "stock_maximo": stock_max,
             "compra_sugerida": 0.0,
             "dias_cobertura_est": round(dias_cobertura, 1),
             "estado_inventario": "SOBRE_STOCK",
-            "accion_recomendada": f"No abastecer: exceso aprox. {exceso_est} u"
+            "accion_recomendada": f"No abastecer: exceso aprox. {exceso_est} u",
         }
 
     compra = max(0.0, objetivo_stock - stock_q)
     if compra > 0.0:
         return {
             "demanda_objetivo_periodo": round(demanda_periodo, 2),
+            "stock_seguridad": stock_seg,
+            "stock_minimo": stock_min,
+            "stock_maximo": stock_max,
             "compra_sugerida": round(compra, 2),
             "dias_cobertura_est": round(dias_cobertura, 1),
             "estado_inventario": "COMPRAR",
-            "accion_recomendada": f"Abastecer {math.ceil(compra)} u para {int(dias_rep)} dias"
+            "accion_recomendada": f"Abastecer {math.ceil(compra)} u para {int(dias_rep)} dias",
         }
 
     estado = "COBERTURA_ALTA" if dias_cobertura > max(90.0, 2.5 * dias_rep) else "CUBIERTO"
     return {
         "demanda_objetivo_periodo": round(demanda_periodo, 2),
+        "stock_seguridad": stock_seg,
+        "stock_minimo": stock_min,
+        "stock_maximo": stock_max,
         "compra_sugerida": 0.0,
         "dias_cobertura_est": round(dias_cobertura, 1),
         "estado_inventario": estado,
-        "accion_recomendada": "Stock suficiente"
+        "accion_recomendada": "Stock suficiente",
     }
 
 
@@ -614,6 +666,10 @@ def construir_compra_centralizada_cd(df_matriz, stock_map, dias_reposicion_defau
         demanda_red_mensual = float(grp_suc["pronostico"].sum())
         necesidad_red_horizonte = float(grp_suc["demanda_objetivo_periodo"].sum())
         dias_rep_sku = int(grp_suc["dias_reposicion"].max()) if "dias_reposicion" in grp_suc.columns else int(dias_reposicion_default)
+
+        stock_seguridad_red = round(float(grp_suc["stock_seguridad"].sum()), 2) if "stock_seguridad" in grp_suc.columns else 0.0
+        stock_minimo_red = round(float(grp_suc["stock_minimo"].sum()), 2) if "stock_minimo" in grp_suc.columns else 0.0
+        stock_maximo_red = round(float(grp_suc["stock_maximo"].sum()), 2) if "stock_maximo" in grp_suc.columns else 0.0
 
         st_cod = stock_idx.get(cod_str, {"cd": 0.0, "suc": 0.0})
         stock_cd_matriz = st_cod["cd"]
@@ -656,6 +712,9 @@ def construir_compra_centralizada_cd(df_matriz, stock_map, dias_reposicion_defau
             "dias_reposicion": dias_rep_sku,
             "demanda_red_mensual": round(demanda_red_mensual, 2),
             "necesidad_red_horizonte": round(necesidad_red_horizonte, 2),
+            "stock_seguridad_red": stock_seguridad_red,
+            "stock_minimo_red": stock_minimo_red,
+            "stock_maximo_red": stock_maximo_red,
             "stock_cd_matriz": round(stock_cd_matriz, 2),
             "stock_sucursales": round(stock_sucursales, 2),
             "stock_cadena_total": round(stock_cadena_total, 2),
@@ -669,7 +728,10 @@ def construir_compra_centralizada_cd(df_matriz, stock_map, dias_reposicion_defau
         })
 
     df_cd = pd.DataFrame(filas_cd)
-    return df_cd.sort_values(by=["monto_compra_cd_est", "compra_centralizada_cd", "codigo"], ascending=[False, False, True]).reset_index(drop=True)
+    return df_cd.sort_values(
+        by=["monto_compra_cd_est", "compra_centralizada_cd", "codigo"],
+        ascending=[False, False, True],
+    ).reset_index(drop=True)
 
 
 def construir_ventas_globales_mensuales(df_matriz, cols_meses, df_global=None):
@@ -771,7 +833,7 @@ def predecir_serie_sku(anios, meses, cantidades, stock_actual=0.0, dias_reposici
             "dias_reposicion": dias_reposicion,
             "sesgo_por_periodo": {},
             "meses_sesgo": "",
-            **inv
+            **inv,
         }
 
     res_ens = _pronostico_ensamble_dado_umbral(
@@ -784,7 +846,7 @@ def predecir_serie_sku(anios, meses, cantidades, stock_actual=0.0, dias_reposici
         **res_ens,
         "stock_actual": round(float(stock_actual), 2),
         "dias_reposicion": dias_reposicion,
-        **inv
+        **inv,
     }
 
 
@@ -862,8 +924,8 @@ ESPEC_CAMPOS_STOCK = {
         "palabras_clave": [
             "dias_reposicion", "días_reposicion", "dias de reposicion", "días de reposición",
             "dias_inventario", "días_inventario", "dias de inventario", "días de inventario",
-            "dias inventario", "días inventario", "dias", "reposicion", "reposición",
-            "inventario", "lead_time", "cobertura"
+            "dias inventario", "días inventario", "dias", "reposicion", "reposición", "inventario",
+            "lead_time", "cobertura",
         ],
     },
     "costo_unitario": {
@@ -989,10 +1051,7 @@ def analizar_mapeo_columnas(info_tabla, especificacion, umbral=0.65):
                     "requerido": cfg["requerido"],
                     "sugerida": mejor_col,
                     "motivo": "Hay varias columnas parecidas; confirma cuál usar.",
-                    "opciones": [
-                        {"columna": c, "muestra": muestras.get(c, [])[:3]}
-                        for c in candidatas
-                    ],
+                    "opciones": [{"columna": c, "muestra": muestras.get(c, [])[:3]} for c in candidatas],
                 })
         else:
             mapeo_sugerido[campo] = None
@@ -1003,10 +1062,7 @@ def analizar_mapeo_columnas(info_tabla, especificacion, umbral=0.65):
                     "requerido": True,
                     "sugerida": None,
                     "motivo": "Campo obligatorio no detectado automáticamente; elige la columna.",
-                    "opciones": [
-                        {"columna": c, "muestra": muestras.get(c, [])[:3]}
-                        for c in cols
-                    ],
+                    "opciones": [{"columna": c, "muestra": muestras.get(c, [])[:3]} for c in cols],
                 })
 
     return {
@@ -1017,9 +1073,9 @@ def analizar_mapeo_columnas(info_tabla, especificacion, umbral=0.65):
 
 
 MESES_MAP = {
-    "enero": 1, "febrero": 2, "marzo": 3, "abril": 4, "mayo": 5, "junio": 6,
-    "julio": 7, "agosto": 8, "septiembre": 9, "setiembre": 9,
-    "octubre": 10, "noviembre": 11, "diciembre": 12,
+    "enero": 1, "febrero": 2, "marzo": 3, "abril": 4,
+    "mayo": 5, "junio": 6, "julio": 7, "agosto": 8,
+    "septiembre": 9, "setiembre": 9, "octubre": 10, "noviembre": 11, "diciembre": 12,
     "ene": 1, "feb": 2, "mar": 3, "abr": 4, "may": 5, "jun": 6,
     "jul": 7, "ago": 8, "sep": 9, "set": 9, "oct": 10, "nov": 11, "dic": 12,
 }
@@ -1179,16 +1235,14 @@ def cargar_stock_flexible(
     col_dias = m_stk.get("dias_reposicion") or _buscar_col(df_stock.columns, [
         "Dias_Reposicion", "Dias Reposicion", "Días_Reposicion", "Días Reposicion", "dias_reposicion", "Dias", "Días",
         "Dias_Inventario", "Dias Inventario", "Días_Inventario", "Días Inventario", "dias de inventario", "días de inventario",
-        "Dias de Reposicion", "Días de Reposición"
+        "Dias de Reposicion", "Días de Reposición",
     ])
     col_costo = m_stk.get("costo_unitario") or _buscar_col(df_stock.columns, ["Costo_Unitario", "Costo Unitario", "Costo", "costo", "Precio_Unitario", "Precio"])
     col_prov = m_stk.get("proveedor") or _buscar_col(df_stock.columns, ["Proveedor", "proveedor", "Supplier", "Fabricante"])
 
     faltantes = [n for n, c in [("Codigo", col_cod), ("Stock", col_stk)] if not c]
     if faltantes:
-        raise ValueError(
-            f"Faltan columnas minimas en '{ruta_stock}': {faltantes}. Encontradas: {list(df_stock.columns)}"
-        )
+        raise ValueError(f"Faltan columnas minimas en '{ruta_stock}': {faltantes}. Encontradas: {list(df_stock.columns)}")
 
     df_s = df_stock.dropna(subset=[col_cod]).copy()
     df_s["_cod"] = df_s[col_cod].astype(str).str.strip()
@@ -1280,21 +1334,24 @@ def construir_tablas_resumen(df_matriz, a_prox, m_prox, umbral_optimo=0.25, resu
             u_cd,
             "Demanda consolidada de la red vs. stock total de la cadena",
         ])
-        if tiene_costo:
-            usd_cd = round(float(df_cd["monto_compra_cd_est"].sum()), 2)
-            val_stk_cd = round(float(df_cd["valor_stock_cadena_est"].sum()), 2) if "valor_stock_cadena_est" in df_cd.columns else 0.0
-            filas_gen.append([
-                "Inversion Estimada Compra Global ($)",
-                usd_cd,
-                "Costeado segun costo unitario del SKU",
-            ])
-            filas_gen.append([
-                "Valor Stock Actual de la Cadena ($)",
-                val_stk_cd,
-                "Inventario total consolidado costeado",
-            ])
+    if tiene_costo and df_cd is not None and not df_cd.empty:
+        usd_cd = round(float(df_cd["monto_compra_cd_est"].sum()), 2)
+        val_stk_cd = round(float(df_cd["valor_stock_cadena_est"].sum()), 2) if "valor_stock_cadena_est" in df_cd.columns else 0.0
+        filas_gen.append([
+            "Inversion Estimada Compra Global ($)",
+            usd_cd,
+            "Costeado segun costo unitario del SKU",
+        ])
+        filas_gen.append([
+            "Valor Stock Actual de la Cadena ($)",
+            val_stk_cd,
+            "Inventario total consolidado costeado",
+        ])
     if df_vm is not None and not df_vm.empty and "total_usd" in df_vm.columns and "codigo" in df_vm.columns:
-        vta_hist_usd = round(float(pd.to_numeric(df_vm.loc[df_vm["codigo"] != "TOTAL_CADENA", "total_usd"], errors="coerce").fillna(0.0).sum()), 2)
+        vta_hist_usd = round(
+            float(pd.to_numeric(df_vm.loc[df_vm["codigo"] != "TOTAL_CADENA", "total_usd"], errors="coerce").fillna(0.0).sum()),
+            2,
+        )
         filas_gen.append([
             "Venta Historica Global Costeada ($)",
             vta_hist_usd,
@@ -1306,7 +1363,7 @@ def construir_tablas_resumen(df_matriz, a_prox, m_prox, umbral_optimo=0.25, resu
         [
             "Error Promedio Historico (sMAPE %)",
             smape_prom if smape_prom is not None else "N/A",
-            "Menor porcentaje indica mayor precision del modelo"
+            "Menor porcentaje indica mayor precision del modelo",
         ],
     ])
 
@@ -1600,9 +1657,9 @@ def escribir_y_formatear_resumen(wb, bloques_resumen):
             celda_ancla = f"{get_column_letter(n_cols + 2)}{fila_header_idx}"
             ws.add_chart(chart, celda_ancla)
 
-            fila_minima_siguiente = fila_header_idx + 15
-            if fila_actual < fila_minima_siguiente:
-                fila_actual = fila_minima_siguiente
+        fila_minima_siguiente = fila_header_idx + 15
+        if fila_actual < fila_minima_siguiente:
+            fila_actual = fila_minima_siguiente
 
         fila_actual += 2
 
@@ -1889,7 +1946,7 @@ def main(
             clave,
             stock_por_codigo.get(
                 cod_sku,
-                {"stock": 0.0, "dias": int(dias_reposicion_default), "costo": 0.0, "proveedor": "", "descripcion": ""}
+                {"stock": 0.0, "dias": int(dias_reposicion_default), "costo": 0.0, "proveedor": "", "descripcion": ""},
             ),
         )
         costo_final = stk_info["costo"] if stk_info["costo"] > 0 else info["costo"]
@@ -1930,6 +1987,9 @@ def main(
             "rango_80_max": res["rango_80"][1],
             "smape_bt_pct": res["smape_bt_pct"],
             "stock_actual": res["stock_actual"],
+            "stock_seguridad": res["stock_seguridad"],
+            "stock_minimo": res["stock_minimo"],
+            "stock_maximo": res["stock_maximo"],
             "sin_dato_stock": not (existe_archivo_stock and encontrado_en_stock),
             "costo_unitario": round(max(0.0, costo_final), 2),
             "dias_reposicion": res["dias_reposicion"],
@@ -1979,8 +2039,10 @@ def main(
     cols_usd = [f"USD_{m}" for m in cols_meses]
     cols_num = cols_meses + cols_u + [
         "cv_limpio_pct", "umbral_cv_pct", "pronostico", "rango_80_min", "rango_80_max",
-        "smape_bt_pct", "stock_actual", "demanda_objetivo_periodo", "compra_sugerida",
-        "dias_cobertura_est", "demanda_red_mensual", "necesidad_red_horizonte",
+        "smape_bt_pct", "stock_actual", "stock_seguridad", "stock_minimo", "stock_maximo",
+        "demanda_objetivo_periodo", "compra_sugerida", "dias_cobertura_est",
+        "demanda_red_mensual", "necesidad_red_horizonte",
+        "stock_seguridad_red", "stock_minimo_red", "stock_maximo_red",
         "stock_cd_matriz", "stock_sucursales", "stock_cadena_total",
         "compra_centralizada_cd", "cobertura_cadena_dias",
         "total_u", "prom_mensual_u",
